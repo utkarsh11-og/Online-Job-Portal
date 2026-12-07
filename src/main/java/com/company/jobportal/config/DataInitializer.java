@@ -9,35 +9,54 @@ import com.company.jobportal.repository.JobListingRepository;
 import com.company.jobportal.repository.MessageRepository;
 import com.company.jobportal.repository.UserRepository;
 import com.company.jobportal.service.ActivityLogService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Profile;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Component;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.SQLException;
+
 @Component
+@Profile({"!prod & !mysql"})
+@ConditionalOnProperty(name = "app.demo-data.enabled", havingValue = "true", matchIfMissing = true)
 public class DataInitializer implements CommandLineRunner {
+    private static final Logger logger = LoggerFactory.getLogger(DataInitializer.class);
+
     private final UserRepository userRepository;
     private final JobListingRepository jobListingRepository;
     private final ApplicationRepository applicationRepository;
     private final MessageRepository messageRepository;
     private final BCryptPasswordEncoder passwordEncoder;
     private final ActivityLogService activityLogService;
+    private final DataSource dataSource;
 
     public DataInitializer(UserRepository userRepository,
                            JobListingRepository jobListingRepository,
                            ApplicationRepository applicationRepository,
                            MessageRepository messageRepository,
                            BCryptPasswordEncoder passwordEncoder,
-                           ActivityLogService activityLogService) {
+                           ActivityLogService activityLogService,
+                           DataSource dataSource) {
         this.userRepository = userRepository;
         this.jobListingRepository = jobListingRepository;
         this.applicationRepository = applicationRepository;
         this.messageRepository = messageRepository;
         this.passwordEncoder = passwordEncoder;
         this.activityLogService = activityLogService;
+        this.dataSource = dataSource;
     }
 
     @Override
     public void run(String... args) {
+        if (!isLocalH2Database()) {
+            logger.info("Skipping demo DataInitializer seeding on non-H2 database");
+            return;
+        }
         if (userRepository.count() > 0) {
             return; // Already initialized
         }
@@ -177,5 +196,15 @@ public class DataInitializer implements CommandLineRunner {
         activityLogService.logActivity("employer@techcorp.com", "EMPLOYER", "JOB_POSTED", "Posted 'Senior Java Backend Engineer'");
         activityLogService.logActivity("seeker@example.com", "JOB_SEEKER", "APPLICATION_SUBMITTED", "Applied to 'Senior Java Backend Engineer'");
         activityLogService.logActivity("employer@techcorp.com", "EMPLOYER", "APPLICATION_STATUS_UPDATED", "Status updated to SHORTLISTED for Alex Morgan");
+    }
+
+    private boolean isLocalH2Database() {
+        try (Connection connection = dataSource.getConnection()) {
+            String url = connection.getMetaData().getURL();
+            return DataSourceConfig.detectVendor(url) == DataSourceConfig.DatabaseVendor.H2;
+        } catch (SQLException ex) {
+            logger.warn("Could not inspect DataSource URL for DataInitializer guard; skipping demo seeding", ex);
+            return false;
+        }
     }
 }

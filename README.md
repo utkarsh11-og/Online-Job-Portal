@@ -1,162 +1,129 @@
-# JobSphere - Enterprise Job Portal Platform
+# JobSphere — Enterprise Online Job Portal
 
-A full-stack, enterprise-grade Online Job Portal application built with **Spring Boot**, **Spring Security**, **Spring Data JPA**, **Hibernate**, **WebSocket**, and modern frontend technologies.
+JobSphere is a full-stack web application built with **Spring Boot 4.1.1**, **Spring Security**, **Spring Data JPA / Hibernate**, **Flyway**, **WebSocket**, and a modular **Vanilla JavaScript (ES6+)** frontend. It provides role-specific portals for **Job Seekers**, **Employers**, and **System Administrators**, with real-time admin activity monitoring and Chart.js analytics.
 
-JobSphere connects employers with top talent through dedicated, role-specific portals for **Job Seekers**, **Employers**, and **System Administrators**, backed by real-time activity tracking and interactive analytics.
-
----
-
-## 🌟 Key Features
-
-### 👤 Role-Based Access Control & Security
-- **JWT (JSON Web Token) Authentication**: Stateless, secure token-based authentication with expiration controls.
-- **BCrypt Password Encryption**: Strong salt-based password hashing.
-- **Three Distinct User Roles**:
-  - `ROLE_JOB_SEEKER`: Search, apply for jobs, upload resumes, and track application lifecycle.
-  - `ROLE_EMPLOYER`: Post job listings, manage applicants, change application statuses, and message candidates.
-  - `ROLE_ADMIN`: Platform-wide governance, user management, system configurations, and real-time activity monitoring.
-
-### 💼 For Job Seekers
-- **Dynamic Job Search & Filtering**: Search by keyword, role, location, job type (Full-time, Part-time, Contract, Remote), and salary.
-- **Resume Upload**: Secure document uploading (PDF, DOCX) with UUID-based storage.
-- **One-Click Applications**: Seamless application submission with cover letter support.
-- **Application Status Tracking**: Live status updates (`APPLIED`, `UNDER_REVIEW`, `SHORTLISTED`, `ACCEPTED`, `REJECTED`).
-- **Direct Messaging**: Communicate directly with employers regarding applications.
-
-### 🏢 For Employers
-- **Job Posting & Lifecycle Management**: Create, edit, close, and archive job postings.
-- **Applicant Pipeline Management**: Review applicant profiles, download attached resumes, and update recruitment stages.
-- **Candidate Communication**: In-app messaging thread with applicants.
-- **Application Statistics**: Overview of applicants per job and candidate engagement.
-
-### 🛡️ For Administrators
-- **User Management**: Search, edit, activate, or deactivate user accounts.
-- **Job Moderation**: Review and govern all job postings across the platform.
-- **System Settings Configuration**: Manage platform-wide operational settings dynamically.
-- **Real-Time Activity Feed**: Live WebSocket feed tracking logins, applications, and job postings.
-- **Interactive Visualizations**: Chart.js graphs displaying user engagement, application trends, and platform metrics.
+> **Verification Status Note:** Local H2 execution and 172 automated tests (163 Java + 9 Node.js) have been verified. Live PostgreSQL 17 and MySQL 8 database engines have **not** yet been runtime-tested against this codebase; do not treat compatibility-mode H2 tests as full production database verification.
 
 ---
 
-## 🛠️ Technology Stack
+## Key Features
+
+### Role-Based Access Control
+- **Stateless JWT Authentication** (`io.jsonwebtoken:jjwt` 0.11.5) with role enforcement (`ROLE_JOB_SEEKER`, `ROLE_EMPLOYER`, `ROLE_ADMIN`).
+- **BCrypt Password Hashing** via `BCryptPasswordEncoder`.
+- **Strict Registration Allowlist**: Public registration permits only `JOB_SEEKER` and `EMPLOYER` (never `ADMIN`) and respects the `ALLOW_REGISTRATION` system setting.
+
+### Job Seeker Portal
+- **Job Search & Filtering**: Filter approved active jobs by keyword, location, and job type (`/api/jobs/public`, `/api/jobs/search`).
+- **Personalized Recommendations**: Skill and headline keyword matching across `ACTIVE` + `APPROVED` listings (`/api/jobs/recommendations`).
+- **Profile & Resume Management**: Update profile details, upload resumes (`.pdf`, `.doc`, `.docx` up to 10 MB), and download resumes securely via authenticated blob fetch or validated HTTP/HTTPS links.
+- **Job Applications & Tracking**: Apply with cover letter and resume, guarded by a database unique constraint (`(job_listing_id, job_seeker_id)`) and daily limit (`MAX_APPLICATIONS_PER_DAY`), with live status visibility (`PENDING`, `REVIEWED`, `SHORTLISTED`, `ACCEPTED`, `REJECTED`).
+- **Direct Messaging**: View recent employer contacts and conversation threads.
+
+### Employer Portal
+- **Job Lifecycle Management**: Create, edit, and delete owned job listings; material edits reset `approvalStatus` to `PENDING` for re-moderation.
+- **Applicant Pipeline**: View applicants for owned jobs, download attached resumes (authorization-checked), update application statuses (`PENDING -> REVIEWED -> SHORTLISTED -> ACCEPTED/REJECTED`, with terminal lock for non-admins), and message candidates.
+- **Dashboard Metrics & Charts**: Funnel and per-job applicant statistics via Chart.js.
+
+### Administrator Portal
+- **User Governance**: Paginated/list user directory, user creation, editing (preserving password hash when password is blank), and referential-integrity-safe deletion.
+- **Job & Application Moderation**: Approve or reject pending job listings (`/api/admin/jobs/{id}/approval`) and override terminal application statuses (`/api/admin/applications/{id}/status`).
+- **Dynamic System Settings**: Manage `SITE_NAME`, `ADMIN_EMAIL`, `AUTO_APPROVE_JOBS`, `ALLOW_REGISTRATION`, and `MAX_APPLICATIONS_PER_DAY`.
+- **Real-Time Activity Feed**: Live admin WebSocket stream (`/ws/activity`) authenticated with single-use 30-second opaque tickets, falling back to polling when WebSockets are unavailable.
+
+---
+
+## Technology Stack
 
 | Layer | Technologies |
 |---|---|
-| **Backend Framework** | Spring Boot 3.x / Java 21+ |
-| **Security & Auth** | Spring Security 6, JJWT (io.jsonwebtoken:jjwt 0.11.5), BCrypt |
-| **Data & Persistence** | Spring Data JPA, Hibernate, H2 Database (Dev), MySQL Connector (Prod) |
-| **Real-Time** | Spring WebSocket (STOMP/SockJS/Raw WebSocket Handler) |
-| **Testing** | JUnit 5, Mockito, Spring Boot Test, MockMvc (34 automated tests) |
-| **Frontend** | HTML5, Modern CSS (Glassmorphism, Responsive Grid/Flexbox), Vanilla JavaScript (ES6+), Chart.js |
-| **Build Tool** | Apache Maven |
+| **Backend** | Spring Boot 4.1.1, Java 21 bytecode target (verified on JDK 27.0.1; compatible with JDK 21/26+), Spring Web, Jakarta Bean Validation |
+| **Security** | Spring Security, JJWT 0.11.5, BCrypt |
+| **Persistence** | Spring Data JPA, Hibernate ORM 7.4.5, HikariCP, H2 (dev/test), PostgreSQL & MySQL drivers + Flyway (`postgresql` / `mysql` locations) |
+| **Real-Time** | Spring WebSocket (`/ws/activity` raw WebSocket handler + single-use ticket handshake) |
+| **Frontend** | HTML5, CSS3, Vanilla ES6+ (`dom-utils.js`, `api-client.js`, `ws-activity.js`, `app.js`), Chart.js |
+| **Testing & Build** | Apache Maven 3.10.0, JUnit 5, Mockito, Spring MockMvc (163 Java tests), Node.js `node:test` (9 JS security tests) |
 
 ---
 
-## 🚀 Getting Started
+## Screenshots
 
-### Prerequisites
-- **Java Development Kit (JDK)**: Version 21 or higher
-- **Maven**: Version 3.8+ (or use included wrapper if available)
-- **Git**
+The repository includes an interactive SPA served from `src/main/resources/static/index.html` with four primary views verified locally on `http://localhost:8081/`:
+- **Public Job Board & Search**: Approved job cards, keyword/location/type filters, and application modal.
+- **Job Seeker Dashboard**: KPI cards (`Available Opportunities`, `Applications Submitted`, `Under Review`, `Shortlisted & Offers`), Personalized Recommendations, Application Tracker, Profile/Resume manager, and Employer Messages.
+- **Employer Dashboard**: KPI cards, Chart.js applicant funnel & per-job breakdown, My Job Listings, Candidate Applications with status transitions & resume download, and Candidate Messages.
+- **Admin Dashboard**: 6 KPI cards, 4 Chart.js analytics charts, Users CRUD, Pending Job Approvals, Application Management, System Settings, and Live WebSocket Activity Feed.
 
-### Installation & Setup
+*(Static screenshot PNGs are not committed to the repository; you can inspect the live views locally after starting the H2 development server below.)*
 
-1. **Clone the repository**:
-   ```bash
-   git clone <REPOSITORY_URL>
-   cd java_guvi_project_v1
-   ```
+---
 
-2. **Build the project**:
-   ```bash
-   mvn clean install
-   ```
+## Installation and Execution
 
-3. **Run automated tests**:
-   ```bash
-   mvn test
-   ```
-   *(All 34 test cases across controllers and service layers run automatically)*
+1. **Prerequisites**
+   - JDK 21+ (Java 26+ / 27 supported; see [SETUP.md](SETUP.md))
+   - Apache Maven 3.8+
+   - Node.js 18+ (optional, for running frontend security unit tests)
 
-4. **Launch the application (Development Profile - H2 In-Memory)**:
-   ```bash
+2. **Build and Run (Local H2 Development Mode)**
+   ```powershell
    mvn spring-boot:run
    ```
+   To isolate uploaded files into a temporary directory during local testing:
+   ```powershell
+   mvn spring-boot:run '-Dspring-boot.run.arguments=--file.upload-dir=target/test-uploads'
+   ```
 
-5. **Access the portal**:
-   - Web Application: [http://localhost:8081](http://localhost:8081)
-   - H2 Database Console: [http://localhost:8081/h2-console](http://localhost:8081/h2-console)
-     - JDBC URL: `jdbc:h2:mem:jobportal`
-     - Username: `sa`
-     - Password: `password`
-
----
-
-## 🌐 Live Demo & Deployment
-
-- **Live URL**: [https://jobsphere.antideploy.app](https://jobsphere.antideploy.app)
-- **Deployment Platform**: [Antideploy](https://antideploy.com)
-- **Cloud Database**: Managed PostgreSQL (Neon)
+3. **Access the Application**
+   - Web Portal: `http://localhost:8080` (use `--server.port=8081` if port `8080` is occupied on your host)
+   - H2 Console (dev mode only): `http://localhost:8080/h2-console` (`jdbc:h2:mem:jobportal`, user `sa`, password `password`)
 
 ---
 
-## 👥 Default Demo Credentials
+## Demo Credentials (Local H2 Only)
 
-Pre-loaded sample accounts for evaluation:
+Seeded automatically by `DataInitializer` **only** when running against H2 with `!prod & !mysql` and `app.demo-data.enabled=true`:
 
-| Role | Email | Password | Description |
+| Role | Email | Password | Seeded Profile |
 |---|---|---|---|
-| **Admin** | `admin@jobportal.com` | `admin123` | Full system administrator access |
-| **Employer** | `employer@techcorp.com` | `employer123` | Enterprise Cloud employer account |
-| **Employer** | `hr@innovatelabs.io` | `employer123` | AI & Labs employer account |
-| **Job Seeker** | `seeker@example.com` | `seeker123` | Senior Java Developer profile |
-| **Job Seeker** | `sarah@example.com` | `seeker123` | Data Science & ML profile |
+| `ADMIN` | `admin@jobportal.com` | `admin123` | System Administrator |
+| `EMPLOYER` | `employer@techcorp.com` | `employer123` | TechCorp Solutions |
+| `EMPLOYER` | `hr@innovatelabs.io` | `employer123` | Innovate Labs |
+| `JOB_SEEKER` | `seeker@example.com` | `seeker123` | Alex Morgan |
+| `JOB_SEEKER` | `sarah@example.com` | `seeker123` | Sarah Chen |
 
 ---
 
-## 🌐 Production Deployment
+## Testing Instructions
 
-To run with MySQL in a production environment:
+Run the complete automated verification suite:
 
-```bash
-mvn spring-boot:run -Dspring-boot.run.profiles=prod
-```
+```powershell
+# Backend JUnit + Spring MockMvc suite (163 tests across 32 classes)
+mvn test
 
-Configure the following environment variables (or set them in `application-prod.properties`):
-- `DB_HOST`: MySQL host (default: `localhost`)
-- `DB_PORT`: MySQL port (default: `3306`)
-- `DB_NAME`: Database name (default: `jobportal`)
-- `DB_USER`: Database username
-- `DB_PASSWORD`: Database password
-- `JWT_SECRET`: Secure 256-bit secret key
+# Frontend Node.js security & module tests (9 tests)
+node --test src/test/js/frontend-security.test.js
 
----
-
-## 📂 Project Architecture
-
-```
-java_guvi_project_v1/
-├── src/
-│   ├── main/
-│   │   ├── java/com/company/jobportal/
-│   │   │   ├── config/          # Security, Web, Data Initializer, WebSocket configs
-│   │   │   ├── controller/      # REST API endpoints (Auth, Admin, Jobs, Applications, etc.)
-│   │   │   ├── model/           # JPA Entities (User, JobListing, Application, Message, etc.)
-│   │   │   ├── repository/      # Spring Data JPA Repositories
-│   │   │   ├── security/        # JWT Filter, Token Provider, UserDetailsService
-│   │   │   ├── service/         # Business logic layer and implementations
-│   │   │   └── websocket/       # Real-time WebSocket handlers & interceptors
-│   │   └── resources/
-│   │       ├── application.properties        # Dev configuration (H2)
-│   │       ├── application-prod.properties   # Production configuration (MySQL)
-│   │       └── static/          # Web frontend (HTML, CSS, JS, Chart.js)
-│   └── test/                    # Automated Unit & Integration test suite
-├── uploads/                     # Resume file storage (git-ignored)
-├── pom.xml                      # Maven build descriptor
-└── README.md                    # Project documentation
+# Whitespace & patch sanity check
+git diff --check
 ```
 
 ---
 
-## 📄 License
-This project is developed for educational and demonstration purposes.
+## Known Functional Gaps & Limitations
+
+- **Message read status (`Message.isRead`):** Messages initialize with `isRead = false` and serialize `"read": false` in `MessageResponse`, but there is currently no mark-as-read API endpoint or UI action.
+- **Self-messaging:** `POST /api/messages` currently accepts `receiverId` equal to the authenticated sender's own user ID (`201 Created`).
+- **Auto-approval default:** `AUTO_APPROVE_JOBS` defaults to `"true"`, so newly created employer jobs start `APPROVED` unless toggled off by an admin or edited by the employer (which resets `approvalStatus` to `PENDING`).
+- **Production DB runtime unverified:** Flyway V1–V5 migrations and Hibernate validation have been tested in H2 compatibility mode, not against live PostgreSQL 17 or MySQL 8 servers.
+
+---
+
+## Additional Documentation
+- [SETUP.md](SETUP.md) — Environment, Java/Maven, H2, PostgreSQL, and MySQL setup
+- [ARCHITECTURE.md](ARCHITECTURE.md) — System design, DTOs, WebSockets, and file flows
+- [DATABASE.md](DATABASE.md) — Schema, constraints, indexes, Flyway V1–V5, and profiles
+- [API.md](API.md) — REST endpoints, DTOs, error schema, and pagination
+- [SECURITY.md](SECURITY.md) — Auth, RBAC, upload/XSS defenses, and WS tickets
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — Common startup, DB, port, upload, and UI issues

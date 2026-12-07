@@ -3,6 +3,8 @@ package com.company.jobportal.service;
 import com.company.jobportal.model.User;
 import com.company.jobportal.repository.UserRepository;
 import com.company.jobportal.security.UserDetailsImpl;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -24,6 +26,9 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public User createUser(User user) {
+        if (user.getPassword() == null || user.getPassword().isBlank()) {
+            throw new IllegalArgumentException("Password is required");
+        }
         // Encode the password before saving
         user.setPassword(passwordEncoder.encode(user.getPassword()));
         return userRepository.save(user);
@@ -46,13 +51,30 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public User updateUser(User user) {
-        // If password is being updated, encode it
-        if (user.getPassword() != null && !user.getPassword().isEmpty()) {
-            // Check if the password is already encoded (to avoid double encoding)
-            // For simplicity, we'll encode it every time; in a real app, you might want to check.
-            user.setPassword(passwordEncoder.encode(user.getPassword()));
+        return userRepository.save(user);
+    }
+
+    @Override
+    public User updateUser(User user, String rawNewPassword) {
+        if (rawNewPassword != null && !rawNewPassword.isBlank()) {
+            user.setPassword(passwordEncoder.encode(rawNewPassword));
         }
         return userRepository.save(user);
+    }
+
+    @Override
+    public void changePassword(User user, String currentPassword, String newPassword) {
+        if (currentPassword == null || currentPassword.isBlank()) {
+            throw new IllegalArgumentException("Current password is required");
+        }
+        if (newPassword == null || newPassword.isBlank()) {
+            throw new IllegalArgumentException("New password is required");
+        }
+        if (!passwordEncoder.matches(currentPassword, user.getPassword())) {
+            throw new IllegalArgumentException("Current password is incorrect");
+        }
+        user.setPassword(passwordEncoder.encode(newPassword));
+        userRepository.save(user);
     }
 
     @Override
@@ -65,5 +87,10 @@ public class UserServiceImpl implements UserService {
         User user = userRepository.findByEmail(email)
                 .orElseThrow(() -> new UsernameNotFoundException("User not found with email: " + email));
         return new UserDetailsImpl(user);
+    }
+
+    @Override
+    public Page<User> getAllUsers(Pageable pageable) {
+        return userRepository.findAll(pageable);
     }
 }

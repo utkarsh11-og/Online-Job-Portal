@@ -1,11 +1,17 @@
 package com.company.jobportal.model;
 
 import jakarta.persistence.*;
-import lombok.Data;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+import org.hibernate.Hibernate;
+
 import java.time.LocalDateTime;
 
 @Entity
-@Data
+@Getter
+@Setter
+@NoArgsConstructor
 @Table(name = "job_listings")
 public class JobListing {
 
@@ -31,7 +37,7 @@ public class JobListing {
 
     private String jobType;  // Full-time, Part-time, Contract, Remote
 
-    @ManyToOne
+    @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "employer_id", nullable = false)
     private User employer;
 
@@ -48,12 +54,29 @@ public class JobListing {
     protected void onCreate() {
         if (status == null) status = "ACTIVE";
         if (approvalStatus == null) approvalStatus = "APPROVED";
-        createdAt = LocalDateTime.now();
-        updatedAt = LocalDateTime.now();
+        if (createdAt == null) createdAt = LocalDateTime.now();
+        if (updatedAt == null) updatedAt = LocalDateTime.now();
     }
 
     @PreUpdate
     protected void onUpdate() {
         updatedAt = LocalDateTime.now();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof JobListing other)) return false;
+        return id != null && id.equals(other.id);
+    }
+
+    @Override
+    public int hashCode() {
+        return Hibernate.getClass(this).hashCode();
+    }
+
+    @Override
+    public String toString() {
+        return "JobListing(id=" + id + ", title=" + title + ", status=" + status + ", approvalStatus=" + approvalStatus + ")";
     }
 }

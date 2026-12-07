@@ -1,7 +1,10 @@
 package com.company.jobportal.service;
 
+import com.company.jobportal.exception.ConflictException;
+import com.company.jobportal.exception.ResourceNotFoundException;
 import com.company.jobportal.model.JobListing;
 import com.company.jobportal.model.User;
+import com.company.jobportal.repository.ApplicationRepository;
 import com.company.jobportal.repository.JobListingRepository;
 import com.company.jobportal.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,6 +37,12 @@ class JobListingServiceTest {
 
     @Mock
     private ActivityLogService activityLogService;
+
+    @Mock
+    private ApplicationRepository applicationRepository;
+
+    @Mock
+    private MessageService messageService;
 
     @InjectMocks
     private JobListingServiceImpl jobListingService;
@@ -98,7 +107,8 @@ class JobListingServiceTest {
 
     @Test
     void updateApprovalStatus_ApprovesAndLogs() {
-        when(jobListingRepository.findById(100L)).thenReturn(Optional.of(jobListing));
+        jobListing.setApprovalStatus("PENDING");
+        when(jobListingRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(jobListing));
         when(jobListingRepository.save(any(JobListing.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         JobListing updated = jobListingService.updateApprovalStatus(100L, "APPROVED");
@@ -120,10 +130,31 @@ class JobListingServiceTest {
 
     @Test
     void deleteJobListing_CallsRepositoryDelete() {
+        when(jobListingRepository.findById(100L)).thenReturn(Optional.of(jobListing));
+        when(applicationRepository.countByJobListingId(100L)).thenReturn(0L);
         doNothing().when(jobListingRepository).deleteById(100L);
 
         jobListingService.deleteJobListing(100L);
 
+        verify(messageService, times(1)).detachJobListing(100L);
         verify(jobListingRepository, times(1)).deleteById(100L);
+        verify(activityLogService, times(1)).logActivity(anyString(), anyString(), eq("JOB_DELETED"), anyString());
+    }
+
+    @Test
+    void deleteJobListing_WhenMissing_ThrowsResourceNotFound() {
+        when(jobListingRepository.findById(999L)).thenReturn(Optional.empty());
+
+        assertThrows(ResourceNotFoundException.class, () -> jobListingService.deleteJobListing(999L));
+        verify(jobListingRepository, never()).deleteById(any());
+    }
+
+    @Test
+    void deleteJobListing_WhenApplicationsExist_ThrowsConflict() {
+        when(jobListingRepository.findById(100L)).thenReturn(Optional.of(jobListing));
+        when(applicationRepository.countByJobListingId(100L)).thenReturn(2L);
+
+        assertThrows(ConflictException.class, () -> jobListingService.deleteJobListing(100L));
+        verify(jobListingRepository, never()).deleteById(any());
     }
 }

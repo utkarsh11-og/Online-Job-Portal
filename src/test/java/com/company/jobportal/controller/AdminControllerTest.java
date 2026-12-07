@@ -63,6 +63,20 @@ class AdminControllerTest {
     }
 
     @Test
+    @WithMockUser(username = "seeker@example.com", roles = {"JOB_SEEKER"})
+    void getStats_AsJobSeeker_ReturnsForbidden() throws Exception {
+        mockMvc.perform(get("/api/admin/stats"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    @WithMockUser(username = "employer@techcorp.com", roles = {"EMPLOYER"})
+    void getAllUsers_AsEmployer_ReturnsForbidden() throws Exception {
+        mockMvc.perform(get("/api/admin/users"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
     @WithMockUser(username = "admin@jobportal.com", roles = {"ADMIN"})
     void createUser_AsAdmin_Success() throws Exception {
         String uniqueEmail = "admin_created_" + UUID.randomUUID().toString().substring(0, 8) + "@jobportal.com";

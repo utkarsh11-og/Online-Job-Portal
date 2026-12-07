@@ -1,9 +1,12 @@
 package com.company.jobportal.security;
 
 import com.company.jobportal.service.UserService;
+import jakarta.servlet.DispatcherType;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.web.authentication.Http403ForbiddenEntryPoint;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
@@ -13,6 +16,7 @@ import org.springframework.security.config.annotation.web.configuration.EnableWe
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
@@ -65,6 +69,7 @@ public class WebSecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authz -> authz
+                        .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         // Static web frontend
                         .requestMatchers("/", "/index.html", "/css/**", "/js/**", "/assets/**", "/favicon.ico").permitAll()
                         // Public auth and console
@@ -73,10 +78,25 @@ public class WebSecurityConfig {
                         .requestMatchers("/ws/**").permitAll()
                         // Public job search & browsing
                         .requestMatchers("/api/jobs/public", "/api/jobs/search").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/jobs/my", "/api/jobs/recommendations",
+                                "/api/jobs/employer/stats", "/api/jobs/seeker/stats").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/jobs/{id}").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/files/**").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/files/upload").hasAnyRole("JOB_SEEKER", "ADMIN")
+                        .requestMatchers(HttpMethod.GET, "/api/files/**").authenticated()
+                        // Admin & Settings
+                        .requestMatchers("/api/admin/**", "/api/settings/**").hasRole("ADMIN")
+                        // User profile vs admin user management
+                        .requestMatchers("/api/users/me", "/api/users/profile", "/api/users/password").authenticated()
+                        .requestMatchers("/api/users/**").hasRole("ADMIN")
                         // All others require authenticated token
                         .anyRequest().authenticated())
+                .exceptionHandling(ex -> ex
+                        .defaultAuthenticationEntryPointFor(
+                                new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED),
+                                request -> "/api/admin/ws-ticket".equals(request.getServletPath()))
+                        .defaultAuthenticationEntryPointFor(
+                                new Http403ForbiddenEntryPoint(),
+                                request -> true))
                 .headers(headers -> headers.frameOptions(frameOptions -> frameOptions.disable()))
                 .authenticationProvider(authenticationProvider())
                 .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);

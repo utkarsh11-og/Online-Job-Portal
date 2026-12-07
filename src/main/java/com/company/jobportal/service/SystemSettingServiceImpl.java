@@ -4,6 +4,7 @@ import com.company.jobportal.model.SystemSetting;
 import com.company.jobportal.repository.SystemSettingRepository;
 import jakarta.annotation.PostConstruct;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Map;
@@ -40,17 +41,20 @@ public class SystemSettingServiceImpl implements SystemSettingService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<SystemSetting> getAllSettings() {
         return systemSettingRepository.findAll();
     }
 
     @Override
+    @Transactional(readOnly = true)
     public SystemSetting getSettingByKey(String key) {
         return systemSettingRepository.findBySettingKey(key)
                 .orElse(null);
     }
 
     @Override
+    @Transactional(readOnly = true)
     public String getSettingValue(String key, String defaultValue) {
         return systemSettingRepository.findBySettingKey(key)
                 .map(s -> s.getSettingValue())
@@ -58,6 +62,7 @@ public class SystemSettingServiceImpl implements SystemSettingService {
     }
 
     @Override
+    @Transactional
     public SystemSetting updateSetting(String key, String value, String description) {
         SystemSetting setting = systemSettingRepository.findBySettingKey(key)
                 .orElse(new SystemSetting(key, value, description));
@@ -71,6 +76,7 @@ public class SystemSettingServiceImpl implements SystemSettingService {
     }
 
     @Override
+    @Transactional
     public void updateSettings(Map<String, String> settings) {
         settings.forEach((key, val) -> {
             systemSettingRepository.findBySettingKey(key).ifPresent(s -> {

@@ -2,9 +2,9 @@
  * JobSphere - Enterprise Job Portal Web App
  */
 
-const BACKEND_PORT = '8081';
-const IS_CROSS_ORIGIN = window.location.protocol === 'file:' || (window.location.port && window.location.port !== BACKEND_PORT);
-const API_BASE = IS_CROSS_ORIGIN ? `http://localhost:${BACKEND_PORT}/api` : '/api';
+const API_BASE = window.JobSphereApi.resolveApiBase(window);
+const escapeHtml = (value) => window.JobSphereDom.escapeHtml(value);
+const safeClassToken = (value, fallback) => window.JobSphereDom.safeClassToken(value, fallback);
 
 const app = {
   token: localStorage.getItem('token') || null,
@@ -12,6 +12,10 @@ const app = {
   currentChatUserId: null,
   currentChatUserRole: null,
   activityWebSocket: null, // Add this
+  activityReconnectTimer: null,
+  isConnectingActivityWs: false,
+  isDisconnectingActivityWs: false,
+  activityWsAuthRejected: false,
   activityStompClient: null, // If using STOMP
   activityCallbacks: [], // Callbacks for activity updates
 
@@ -82,19 +86,20 @@ const app = {
 
   // HTTP Helper with Bearer token
   async api(endpoint, options = {}) {
-    const headers = options.headers || {};
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
-    if (!(options.body instanceof FormData) && !headers['Content-Type']) {
-      headers['Content-Type'] = 'application/json';
+    if (!this._apiClient) {
+      this._apiClient = window.JobSphereApi.createApiClient({
+        apiBase: API_BASE,
+        getToken: () => this.token,
+        onUnauthorized: () => {
+          this.logout();
+          this.showToast('Session expired. Please log in again.', 'error');
+        }
+      });
     }
 
     try {
-      const res = await fetch(`${API_BASE}${endpoint}`, { ...options, headers });
-      if (res.status === 401) {
-        this.logout();
-        this.showToast('Session expired. Please log in again.', 'error');
+      const res = await this._apiClient(endpoint, options);
+      if (res && res.status === 401) {
         throw new Error('Unauthorized');
       }
       return res;
@@ -104,18 +109,67 @@ const app = {
     }
   },
 
+  async extractApiErrorMessage(res, fallbackMessage) {
+    const extracted = await window.JobSphereApi.extractApiErrorMessage(res, null);
+    if (extracted) {
+      return extracted;
+    }
+    if (res && res.status === 404) {
+      return 'The requested record could not be found.';
+    }
+    if (res && res.status === 409) {
+      return 'Cannot delete because related records still depend on it.';
+    }
+    return fallbackMessage;
+  },
+
+  async downloadResume(event, resumeUrl) {
+    if (event) event.preventDefault();
+    if (!resumeUrl) return false;
+
+    const baseOrigin = (typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol))
+      ? window.location.origin
+      : 'http://localhost:8080';
+    const resolved = window.JobSphereApi.resolveSafeDownloadTarget(resumeUrl, baseOrigin);
+
+    if (resolved.type === 'invalid') {
+      this.showToast('Invalid or unsupported resume URL.', 'error');
+      return false;
+    }
+
+    if (resolved.type === 'external') {
+      window.open(resolved.url, '_blank', 'noopener,noreferrer');
+      return false;
+    }
+
+    const endpoint = resolved.endpoint;
+    try {
+      const res = await this.api(endpoint);
+      if (!res.ok) {
+        this.showToast('Unable to download resume', 'error');
+        return false;
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const cleanPath = endpoint.split('?')[0];
+      const fileName = cleanPath.substring(cleanPath.lastIndexOf('/') + 1) || 'resume';
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (err) {
+      this.showToast('Error downloading resume', 'error');
+    }
+    return false;
+  },
+
   showToast(message, type = 'info') {
     const container = document.getElementById('toastContainer');
-    const toast = document.createElement('div');
-    toast.className = `toast ${type}`;
-    toast.innerHTML = `
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        ${type === 'success' 
-          ? '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>'
-          : '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>'}
-      </svg>
-      <span>${message}</span>
-    `;
+    if (!container) return;
+    const toast = window.JobSphereDom.createToastElement(document, message, type);
     container.appendChild(toast);
     setTimeout(() => {
       toast.style.opacity = '0';
@@ -204,88 +258,50 @@ const app = {
   },
 
   // WEBSOCKET CONNECTION METHODS
-  connectActivityWebSocket() {
-    if (!this.currentUser || this.currentUser.role !== 'ADMIN') {
-      return; // Only admins need activity feed
+  getActivityWsManager() {
+    if (!this._activityWsManager) {
+      this._activityWsManager = window.JobSphereActivityWs.createActivityWsManager({
+        apiCall: (endpoint, options) => this.api(endpoint, options),
+        getToken: () => this.token,
+        getCurrentUser: () => this.currentUser,
+        resolveWsBaseFn: () => window.JobSphereApi.resolveWsBase(window, API_BASE),
+        onActivity: (activity) => this.handleActivityUpdate(activity),
+        onPollTick: () => this.loadAdminActivities()
+      });
     }
+    return this._activityWsManager;
+  },
 
-    // Check if WebSocket is supported
+  async connectActivityWebSocket() {
     if (!('WebSocket' in window)) {
-      console.warn('WebSocket not supported, falling back to polling');
       this.setupActivityPolling();
       return;
     }
+    return this.getActivityWsManager().connect();
+  },
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = IS_CROSS_ORIGIN ? `localhost:${BACKEND_PORT}` : window.location.host;
-    const wsUrl = `${protocol}//${host}/ws/activity`;
-
-    try {
-      this.activityWebSocket = new WebSocket(wsUrl);
-
-      this.activityWebSocket.onopen = () => {
-        console.log('Connected to activity WebSocket');
-        // Optionally send a heartbeat or initial message
-      };
-
-      this.activityWebSocket.onmessage = (event) => {
-        try {
-          const activity = JSON.parse(event.data);
-          this.handleActivityUpdate(activity);
-        } catch (e) {
-          console.error('Error parsing activity WebSocket message:', e);
-        }
-      };
-
-      this.activityWebSocket.onclose = () => {
-        console.log('Disconnected from activity WebSocket');
-        // Attempt to reconnect after delay
-        setTimeout(() => this.connectActivityWebSocket(), 5000);
-      };
-
-      this.activityWebSocket.onerror = (error) => {
-        console.error('WebSocket error:', error);
-      };
-    } catch (e) {
-      console.error('Failed to create WebSocket connection:', e);
-      // Fallback to polling will handle this case
-      this.setupActivityPolling();
-    }
+  scheduleActivityReconnect() {
+    this.getActivityWsManager().scheduleReconnect();
   },
 
   disconnectActivityWebSocket() {
-    if (this.activityWebSocket) {
-      this.activityWebSocket.close();
-      this.activityWebSocket = null;
+    if (this._activityWsManager) {
+      this._activityWsManager.disconnect();
     }
   },
 
   handleActivityUpdate(activity) {
-    // Add activity to feed (similar to how loadAdminActivities works)
-    // This will be called whenever a new activity arrives via WebSocket
     const feed = document.getElementById('adminActivityFeed');
     if (!feed) return;
 
-    const activityElement = document.createElement('div');
-    activityElement.className = 'activity-item';
-    activityElement.innerHTML = `
-      <div class="activity-icon-box">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-      </div>
-      <div class="activity-content">
-        <div class="activity-title">${activity.details}</div>
-        <div class="activity-meta">
-          <span><strong>${activity.userEmail || 'System'}</strong></span>
-          ${activity.userRole ? `• <span class="role-tag ${activity.userRole.toLowerCase()}">${activity.userRole}</span>` : ''}
-          • <span>${this.formatDate(activity.timestamp)}</span>
-        </div>
-      </div>
-    `;
+    const activityElement = window.JobSphereDom.createActivityItemElement(
+      document,
+      activity,
+      (ts) => this.formatDate(ts)
+    );
 
-    // Prepend to feed (newest first)
     feed.insertBefore(activityElement, feed.firstChild);
 
-    // Limit feed to last 50 activities for performance
     while (feed.children.length > 50) {
       feed.removeChild(feed.lastChild);
     }
@@ -293,24 +309,23 @@ const app = {
 
   // Fallback polling method for older browsers or when WebSocket fails
   setupActivityPolling() {
-    // Clear any existing interval
-    if (this.activityPollingInterval) {
-      clearInterval(this.activityPollingInterval);
-    }
-
-    // Poll every 10 seconds
-    this.activityPollingInterval = setInterval(() => {
-      this.loadAdminActivities(); // This will try to reconnect WebSocket
-    }, 10000);
+    this.getActivityWsManager().setupPolling();
   },
 
   // Cleanup methods
   cleanupActivityConnections() {
-    this.disconnectActivityWebSocket();
+    if (this._activityWsManager) {
+      this._activityWsManager.cleanup();
+    }
+    if (this.activityReconnectTimer) {
+      clearTimeout(this.activityReconnectTimer);
+      this.activityReconnectTimer = null;
+    }
     if (this.activityPollingInterval) {
       clearInterval(this.activityPollingInterval);
       this.activityPollingInterval = null;
     }
+    this.activityWsAuthRejected = false;
   },
 
   // VIEW NAVIGATION
@@ -675,11 +690,12 @@ const app = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
       });
-      const data = await res.json();
       if (!res.ok) {
-        this.showToast(data.error || 'Login failed', 'error');
+        const message = await this.extractApiErrorMessage(res, 'Login failed');
+        this.showToast(message, 'error');
         return;
       }
+      const data = await res.json();
 
       this.token = data.token;
       this.currentUser = data.user;
@@ -709,11 +725,12 @@ const app = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, email, password, role })
       });
-      const data = await res.json();
       if (!res.ok) {
-        this.showToast(data.error || 'Registration failed', 'error');
+        const message = await this.extractApiErrorMessage(res, 'Registration failed');
+        this.showToast(message, 'error');
         return;
       }
+      await res.json();
 
       this.showToast('Account created successfully! Please sign in.', 'success');
       this.openAuthModal('login', role);
@@ -731,8 +748,8 @@ const app = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
       });
-      const data = await res.json();
       if (res.ok) {
+        const data = await res.json();
         this.token = data.token;
         this.currentUser = data.user;
         localStorage.setItem('token', this.token);
@@ -741,7 +758,8 @@ const app = {
         this.showToast(`Logged in as ${this.currentUser.name} (${this.currentUser.role})`, 'success');
         this.openDashboard();
       } else {
-        this.showToast(data.error || 'Demo login failed', 'error');
+        const message = await this.extractApiErrorMessage(res, 'Demo login failed');
+        this.showToast(message, 'error');
       }
     } catch (err) {
       this.showToast('Could not reach backend', 'error');
@@ -751,6 +769,8 @@ const app = {
   logout() {
     this.token = null;
     this.currentUser = null;
+    this.activityWsAuthRejected = false;
+    this.cleanupActivityConnections();
     localStorage.removeItem('token');
     localStorage.removeItem('currentUser');
     this.updateNavAuth();
@@ -807,36 +827,35 @@ const app = {
     grid.innerHTML = jobs.map(job => {
       const company = job.companyName || (job.employer ? job.employer.name : 'Verified Employer');
       const salary = this.formatCurrency(job.salary);
-      const isJobSeeker = this.currentUser && this.currentUser.role === 'JOB_SEEKER';
 
       return `
         <div class="job-card">
           <div class="job-card-top">
-            <div class="job-company">${company}</div>
-            <h3 class="job-title">${job.title}</h3>
+            <div class="job-company">${escapeHtml(company)}</div>
+            <h3 class="job-title">${escapeHtml(job.title)}</h3>
             <div class="job-meta-chips">
               <span class="chip">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
-                ${job.location || 'Remote'}
+                ${escapeHtml(job.location || 'Remote')}
               </span>
               <span class="chip">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                ${job.jobType || 'Full-time'}
+                ${escapeHtml(job.jobType || 'Full-time')}
               </span>
               <span class="chip salary">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" x2="22" y1="10" y2="10"/></svg>
-                ${salary} / yr
+                ${escapeHtml(salary)} / yr
               </span>
             </div>
-            <p class="job-desc">${job.description}</p>
+            <p class="job-desc">${escapeHtml(job.description)}</p>
             <div class="job-requirements">
-              <strong>Key Requirements:</strong> ${job.requirements}
+              <strong>Key Requirements:</strong> ${escapeHtml(job.requirements)}
             </div>
           </div>
           <div class="job-card-footer">
-            <span style="font-size:0.75rem; color:var(--text-muted);">Posted ${this.formatDate(job.createdAt)}</span>
-            <button class="btn-primary" style="padding:0.5rem 1.1rem; font-size:0.88rem;" onclick="app.openApplyModal(${job.id}, '${escape(job.title)}', '${escape(company)}')">
-              ${this.t('apply_now', 'Apply Now')}
+            <span style="font-size:0.75rem; color:var(--text-muted);">Posted ${escapeHtml(this.formatDate(job.createdAt))}</span>
+            <button class="btn-primary js-apply-job-btn" style="padding:0.5rem 1.1rem; font-size:0.88rem;" data-job-id="${escapeHtml(job.id)}" data-job-title="${escapeHtml(job.title)}" data-company-name="${escapeHtml(company)}">
+              ${escapeHtml(this.t('apply_now', 'Apply Now'))}
             </button>
           </div>
         </div>
@@ -857,8 +876,8 @@ const app = {
     }
 
     document.getElementById('applyJobId').value = jobId;
-    document.getElementById('applyModalJobTitle').innerText = unescape(jobTitle);
-    document.getElementById('applyModalCompany').innerText = unescape(companyName);
+    document.getElementById('applyModalJobTitle').textContent = jobTitle || '';
+    document.getElementById('applyModalCompany').textContent = companyName || '';
     document.getElementById('applyCoverLetter').value = '';
     document.getElementById('applyResumeUrl').value = this.currentUser.resumeUrl || '';
     document.getElementById('applyResumeStatus').innerText = this.currentUser.resumeUrl ? '✓ Using profile resume' : '';
@@ -881,12 +900,14 @@ const app = {
         method: 'POST',
         body: formData
       });
-      const data = await res.json();
       if (res.ok) {
+        const data = await res.json();
         document.getElementById('applyResumeUrl').value = data.fileUrl;
         statusEl.innerText = `✓ Uploaded: ${file.name}`;
       } else {
-        statusEl.innerText = 'Upload failed';
+        const message = await this.extractApiErrorMessage(res, 'Upload failed');
+        statusEl.innerText = message;
+        this.showToast(message, 'error');
       }
     } catch (err) {
       statusEl.innerText = 'Upload failed';
@@ -899,6 +920,11 @@ const app = {
     const coverLetter = document.getElementById('applyCoverLetter').value;
     const resumeUrl = document.getElementById('applyResumeUrl').value;
 
+    if (!resumeUrl || !resumeUrl.trim()) {
+      this.showToast('Please upload or attach a resume before submitting your application.', 'error');
+      return;
+    }
+
     try {
       const res = await this.api('/applications', {
         method: 'POST',
@@ -908,9 +934,9 @@ const app = {
           resumeUrl
         })
       });
-      const data = await res.json();
       if (!res.ok) {
-        this.showToast(data.error || 'Application failed', 'error');
+        const message = await this.extractApiErrorMessage(res, 'Application failed');
+        this.showToast(message, 'error');
         return;
       }
 
@@ -931,18 +957,20 @@ const app = {
     await this.loadAdminStats();
     await this.loadAdminUsers();
     await this.loadAdminApprovals();
+    await this.loadAdminApplications();
     await this.loadAdminSettings();
     await this.loadAdminActivities();
   },
 
   setAdminTab(tabName, btn) {
-    const tabs = ['adminTabUsers', 'adminTabApprovals', 'adminTabSettings', 'adminTabStats', 'adminTabActivities'];
+    const tabs = ['adminTabUsers', 'adminTabApprovals', 'adminTabApplications', 'adminTabSettings', 'adminTabStats', 'adminTabActivities'];
     tabs.forEach(t => document.getElementById(t).style.display = 'none');
     document.querySelectorAll('#viewAdminDashboard .tab-btn').forEach(b => b.classList.remove('active'));
 
     const tabMap = {
       users: 'adminTabUsers',
       approvals: 'adminTabApprovals',
+      applications: 'adminTabApplications',
       settings: 'adminTabSettings',
       stats: 'adminTabStats',
       activities: 'adminTabActivities'
@@ -952,6 +980,7 @@ const app = {
     if (btn) btn.classList.add('active');
 
     if (tabName === 'approvals') this.loadAdminApprovals();
+    if (tabName === 'applications') this.loadAdminApplications();
     if (tabName === 'activities') this.loadAdminActivities();
     if (tabName === 'stats') this.loadAdminStats();
   },
@@ -1187,18 +1216,18 @@ const app = {
 
       tbody.innerHTML = users.map(u => `
         <tr>
-          <td><code style="color:var(--text-muted);">#${u.id}</code></td>
-          <td style="font-weight:600;">${u.name}</td>
-          <td>${u.email}</td>
-          <td><span class="role-tag ${u.role ? u.role.toLowerCase() : ''}">${u.role}</span></td>
+          <td><code style="color:var(--text-muted);">#${escapeHtml(u.id)}</code></td>
+          <td style="font-weight:600;">${escapeHtml(u.name)}</td>
+          <td>${escapeHtml(u.email)}</td>
+          <td><span class="role-tag ${u.role ? safeClassToken(u.role.toLowerCase(), 'user') : ''}">${escapeHtml(u.role)}</span></td>
           <td style="color:var(--text-secondary); max-width:200px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;">
-            ${u.headline || '—'}
+            ${escapeHtml(u.headline || '—')}
           </td>
-          <td style="color:var(--text-muted); font-size:0.85rem;">${this.formatDate(u.createdAt)}</td>
+          <td style="color:var(--text-muted); font-size:0.85rem;">${escapeHtml(this.formatDate(u.createdAt))}</td>
           <td>
             <div style="display:flex; gap:0.4rem;">
-              <button class="btn-secondary" style="padding:0.35rem 0.65rem;" onclick="app.openEditUserModal(${u.id})">Edit</button>
-              <button class="btn-danger" style="padding:0.35rem 0.65rem;" onclick="app.deleteUser(${u.id})">Delete</button>
+              <button class="btn-secondary" style="padding:0.35rem 0.65rem;" onclick="app.openEditUserModal(${Number(u.id)})">Edit</button>
+              <button class="btn-danger" style="padding:0.35rem 0.65rem;" onclick="app.deleteUser(${Number(u.id)})">Delete</button>
             </div>
           </td>
         </tr>
@@ -1216,6 +1245,9 @@ const app = {
         this.showToast('User deleted successfully', 'success');
         this.loadAdminUsers();
         this.loadAdminStats();
+      } else {
+        const message = await this.extractApiErrorMessage(res, 'Failed to delete user');
+        this.showToast(message, 'error');
       }
     } catch (err) {
       this.showToast('Failed to delete user', 'error');
@@ -1336,15 +1368,15 @@ const app = {
 
       tbody.innerHTML = pendingJobs.map(j => `
         <tr>
-          <td style="font-weight:600;">${j.title}</td>
-          <td>${j.companyName || (j.employer ? j.employer.name : 'Employer')}</td>
-          <td>${j.location || 'Remote'} • ${j.jobType || 'Full-time'}</td>
-          <td style="color:#34d399; font-weight:600;">${this.formatCurrency(j.salary)}</td>
+          <td style="font-weight:600;">${escapeHtml(j.title)}</td>
+          <td>${escapeHtml(j.companyName || (j.employer ? j.employer.name : 'Employer'))}</td>
+          <td>${escapeHtml(j.location || 'Remote')} • ${escapeHtml(j.jobType || 'Full-time')}</td>
+          <td style="color:#34d399; font-weight:600;">${escapeHtml(this.formatCurrency(j.salary))}</td>
           <td><span class="status-badge pending">PENDING</span></td>
           <td>
             <div style="display:flex; gap:0.5rem;">
-              <button class="btn-success" onclick="app.updateJobApproval(${j.id}, 'APPROVED')">Approve</button>
-              <button class="btn-danger" onclick="app.updateJobApproval(${j.id}, 'REJECTED')">Reject</button>
+              <button class="btn-success" onclick="app.updateJobApproval(${Number(j.id)}, 'APPROVED')">Approve</button>
+              <button class="btn-danger" onclick="app.updateJobApproval(${Number(j.id)}, 'REJECTED')">Reject</button>
             </div>
           </td>
         </tr>
@@ -1364,9 +1396,69 @@ const app = {
         this.showToast(`Job listing marked as ${status}`, 'success');
         this.loadAdminApprovals();
         this.loadAdminStats();
+      } else {
+        const message = await this.extractApiErrorMessage(res, 'Failed to update job approval status');
+        this.showToast(message, 'error');
       }
     } catch (err) {
       this.showToast('Failed to update job approval status', 'error');
+    }
+  },
+
+  async loadAdminApplications() {
+    const tbody = document.getElementById('adminApplicationsTableBody');
+    if (!tbody) return;
+    try {
+      const res = await this.api('/admin/applications');
+      if (!res.ok) return;
+      const apps = await res.json();
+      if (!apps || apps.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:2rem; color:var(--text-muted);">No applications found.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = apps.map(a => `
+        <tr>
+          <td>#${escapeHtml(a.id)}</td>
+          <td>
+            <div style="font-weight:600;">${escapeHtml(a.jobSeeker ? a.jobSeeker.name : 'Applicant')}</div>
+            <div style="font-size:0.78rem; color:var(--text-muted);">${escapeHtml(a.jobSeeker ? a.jobSeeker.email : '')}</div>
+          </td>
+          <td><strong>${escapeHtml(a.jobListing ? a.jobListing.title : 'Listing')}</strong></td>
+          <td><span class="status-badge ${safeClassToken((a.status || 'PENDING').toLowerCase(), 'pending')}">${escapeHtml(a.status)}</span></td>
+          <td>
+            <select class="form-control" style="padding:0.35rem 0.5rem; font-size:0.82rem;" onchange="app.adminOverrideApplicationStatus(${Number(a.id)}, this.value)">
+              <option value="PENDING" ${a.status === 'PENDING' ? 'selected' : ''}>Pending</option>
+              <option value="REVIEWED" ${a.status === 'REVIEWED' ? 'selected' : ''}>Reviewed</option>
+              <option value="SHORTLISTED" ${a.status === 'SHORTLISTED' ? 'selected' : ''}>Shortlisted</option>
+              <option value="ACCEPTED" ${a.status === 'ACCEPTED' ? 'selected' : ''}>Accepted</option>
+              <option value="REJECTED" ${a.status === 'REJECTED' ? 'selected' : ''}>Rejected</option>
+            </select>
+          </td>
+        </tr>
+      `).join('');
+    } catch (err) {
+      console.error(err);
+    }
+  },
+
+  async adminOverrideApplicationStatus(id, status) {
+    try {
+      const res = await this.api(`/admin/applications/${id}/status`, {
+        method: 'PUT',
+        body: JSON.stringify({ status })
+      });
+      if (res.ok) {
+        this.showToast(`Admin status override applied: ${status}`, 'success');
+        this.loadAdminApplications();
+        this.loadAdminStats();
+      } else {
+        const message = await this.extractApiErrorMessage(res, 'Failed to override application status');
+        this.showToast(message, 'error');
+        this.loadAdminApplications();
+      }
+    } catch (err) {
+      this.showToast('Failed to override application status', 'error');
+      this.loadAdminApplications();
     }
   },
 
@@ -1378,9 +1470,9 @@ const app = {
 
       container.innerHTML = settings.map(s => `
         <div style="background:rgba(255,255,255,0.02); padding:1.25rem; border-radius:var(--radius-md); border:1px solid var(--border-glass);">
-          <label style="font-weight:700; font-size:0.88rem; display:block; margin-bottom:0.25rem;">${s.settingKey}</label>
-          <p style="font-size:0.78rem; color:var(--text-muted); margin-bottom:0.6rem;">${s.description || ''}</p>
-          <input type="text" class="form-control admin-setting-input" data-key="${s.settingKey}" value="${s.settingValue}">
+          <label style="font-weight:700; font-size:0.88rem; display:block; margin-bottom:0.25rem;">${escapeHtml(s.settingKey)}</label>
+          <p style="font-size:0.78rem; color:var(--text-muted); margin-bottom:0.6rem;">${escapeHtml(s.description || '')}</p>
+          <input type="text" class="form-control admin-setting-input" data-key="${escapeHtml(s.settingKey)}" value="${escapeHtml(s.settingValue)}">
         </div>
       `).join('');
     } catch (err) {
@@ -1424,21 +1516,16 @@ const app = {
         return;
       }
 
-      feed.innerHTML = activities.slice(0, 30).map(a => `
-        <div class="activity-item">
-          <div class="activity-icon-box">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          </div>
-          <div class="activity-content">
-            <div class="activity-title">${a.details}</div>
-            <div class="activity-meta">
-              <span><strong>${a.userEmail || 'System'}</strong></span>
-              ${a.userRole ? `• <span class="role-tag ${a.userRole.toLowerCase()}">${a.userRole}</span>` : ''}
-              • <span>${this.formatDate(a.timestamp)}</span>
-            </div>
-          </div>
-        </div>
-      `).join('');
+      feed.textContent = '';
+      const fragment = document.createDocumentFragment();
+      activities.slice(0, 30).forEach(a => {
+        fragment.appendChild(window.JobSphereDom.createActivityItemElement(
+          document,
+          a,
+          (ts) => this.formatDate(ts)
+        ));
+      });
+      feed.appendChild(fragment);
     } catch (err) {
       console.error(err);
       // Fallback to polling if WebSocket fails
@@ -1606,16 +1693,16 @@ const app = {
 
       tbody.innerHTML = jobs.map(j => `
         <tr>
-          <td style="font-weight:600;">${j.title}</td>
-          <td>${j.location || 'Remote'} • ${j.jobType || 'Full-time'}</td>
-          <td style="color:#34d399; font-weight:600;">${this.formatCurrency(j.salary)}</td>
-          <td><span class="status-badge ${j.status.toLowerCase()}">${j.status}</span></td>
-          <td><span class="status-badge ${j.approvalStatus.toLowerCase()}">${j.approvalStatus}</span></td>
-          <td style="color:var(--text-muted); font-size:0.85rem;">${this.formatDate(j.createdAt)}</td>
+          <td style="font-weight:600;">${escapeHtml(j.title)}</td>
+          <td>${escapeHtml(j.location || 'Remote')} • ${escapeHtml(j.jobType || 'Full-time')}</td>
+          <td style="color:#34d399; font-weight:600;">${escapeHtml(this.formatCurrency(j.salary))}</td>
+          <td><span class="status-badge ${safeClassToken((j.status || '').toLowerCase(), 'pending')}">${escapeHtml(j.status)}</span></td>
+          <td><span class="status-badge ${safeClassToken((j.approvalStatus || '').toLowerCase(), 'pending')}">${escapeHtml(j.approvalStatus)}</span></td>
+          <td style="color:var(--text-muted); font-size:0.85rem;">${escapeHtml(this.formatDate(j.createdAt))}</td>
           <td>
             <div style="display:flex; gap:0.4rem;">
-              <button class="btn-secondary" style="padding:0.35rem 0.65rem;" onclick="app.editJob(${j.id})">Edit</button>
-              <button class="btn-danger" onclick="app.deleteJob(${j.id})">Delete</button>
+              <button class="btn-secondary" style="padding:0.35rem 0.65rem;" onclick="app.editJob(${Number(j.id)})">Edit</button>
+              <button class="btn-danger" onclick="app.deleteJob(${Number(j.id)})">Delete</button>
             </div>
           </td>
         </tr>
@@ -1692,7 +1779,8 @@ const app = {
         this.loadEmployerJobs();
         this.loadEmployerStats();
       } else {
-        this.showToast('Failed to save job posting', 'error');
+        const message = await this.extractApiErrorMessage(res, 'Failed to save job posting');
+        this.showToast(message, 'error');
       }
     } catch (err) {
       this.showToast('Error saving job posting', 'error');
@@ -1707,6 +1795,9 @@ const app = {
         this.showToast('Job listing deleted', 'success');
         this.loadEmployerJobs();
         this.loadEmployerStats();
+      } else {
+        const message = await this.extractApiErrorMessage(res, 'Could not delete job');
+        this.showToast(message, 'error');
       }
     } catch (err) {
       this.showToast('Could not delete job', 'error');
@@ -1727,21 +1818,23 @@ const app = {
       tbody.innerHTML = apps.map(a => `
         <tr>
           <td>
-            <div style="font-weight:600;">${a.jobSeeker.name}</div>
-            <div style="font-size:0.78rem; color:var(--text-muted);">${a.jobSeeker.email}</div>
+            <div style="font-weight:600;">${escapeHtml(a.jobSeeker.name)}</div>
+            <div style="font-size:0.78rem; color:var(--text-muted);">${escapeHtml(a.jobSeeker.email)}</div>
           </td>
-          <td><strong>${a.jobListing.title}</strong></td>
+          <td><strong>${escapeHtml(a.jobListing.title)}</strong></td>
           <td style="max-width:200px;">
-            <div style="font-size:0.8rem; color:var(--text-secondary);">${a.jobSeeker.headline || '—'}</div>
-            <div style="font-size:0.75rem; color:var(--accent-primary); font-weight:600; margin-top:2px;">${a.jobSeeker.skills || ''}</div>
+            <div style="font-size:0.8rem; color:var(--text-secondary);">${escapeHtml(a.jobSeeker.headline || '—')}</div>
+            <div style="font-size:0.75rem; color:var(--accent-primary); font-weight:600; margin-top:2px;">${escapeHtml(a.jobSeeker.skills || '')}</div>
           </td>
           <td style="max-width:240px;">
-            <div style="font-size:0.82rem; font-style:italic; margin-bottom:4px;">"${a.coverLetter || ''}"</div>
-            ${a.resumeUrl ? `<a href="${a.resumeUrl}" target="_blank" style="font-size:0.8rem; color:var(--accent-primary); text-decoration:underline;">📄 View Resume</a>` : '<span style="color:var(--text-muted); font-size:0.75rem;">No resume attached</span>'}
+            <div style="font-size:0.82rem; font-style:italic; margin-bottom:4px;">"${escapeHtml(a.coverLetter || '')}"</div>
+            ${a.resumeUrl ? `<a href="#" class="js-download-resume-btn" data-resume-url="${escapeHtml(a.resumeUrl)}" style="font-size:0.8rem; color:var(--accent-primary); text-decoration:underline;">📄 View Resume</a>` : '<span style="color:var(--text-muted); font-size:0.75rem;">No resume attached</span>'}
           </td>
-          <td><span class="status-badge ${a.status.toLowerCase()}">${a.status}</span></td>
+          <td><span class="status-badge ${safeClassToken((a.status || 'PENDING').toLowerCase(), 'pending')}">${escapeHtml(a.status)}</span></td>
           <td>
-            <select class="form-control" style="padding:0.35rem 0.5rem; font-size:0.82rem;" onchange="app.updateApplicationStatus(${a.id}, this.value)">
+            <select class="form-control" style="padding:0.35rem 0.5rem; font-size:0.82rem;"
+              ${!(this.currentUser && this.currentUser.role === 'ADMIN') && (a.status === 'ACCEPTED' || a.status === 'REJECTED') ? 'disabled title="Terminal status locked; contact an ADMIN to override"' : ''}
+              onchange="app.updateApplicationStatus(${Number(a.id)}, this.value)">
               <option value="PENDING" ${a.status === 'PENDING' ? 'selected' : ''}>Pending</option>
               <option value="REVIEWED" ${a.status === 'REVIEWED' ? 'selected' : ''}>Reviewed</option>
               <option value="SHORTLISTED" ${a.status === 'SHORTLISTED' ? 'selected' : ''}>Shortlisted</option>
@@ -1750,7 +1843,7 @@ const app = {
             </select>
           </td>
           <td>
-            <button class="btn-secondary" style="padding:0.35rem 0.65rem;" onclick="app.startChatWithUser(${a.jobSeeker.id}, '${escape(a.jobSeeker.name)}', 'JOB_SEEKER')">
+            <button class="btn-secondary js-start-chat-btn" style="padding:0.35rem 0.65rem;" data-user-id="${escapeHtml(a.jobSeeker.id)}" data-user-name="${escapeHtml(a.jobSeeker.name)}" data-user-role="JOB_SEEKER">
               Message
             </button>
           </td>
@@ -1771,9 +1864,14 @@ const app = {
         this.showToast(`Candidate status updated to ${status}`, 'success');
         this.loadEmployerStats();
         this.loadEmployerApplications();
+      } else {
+        const message = await this.extractApiErrorMessage(res, 'Could not update status');
+        this.showToast(message, 'error');
+        this.loadEmployerApplications();
       }
     } catch (err) {
       this.showToast('Could not update status', 'error');
+      this.loadEmployerApplications();
     }
   },
 
@@ -1789,11 +1887,11 @@ const app = {
       }
 
       list.innerHTML = contacts.map(c => `
-        <div class="contact-item ${this.currentChatUserId === c.id ? 'active' : ''}" onclick="app.startChatWithUser(${c.id}, '${escape(c.name)}', '${c.role}')">
-          <div class="user-avatar" style="width:30px; height:30px; font-size:0.75rem;">${c.name.charAt(0).toUpperCase()}</div>
+        <div class="contact-item ${this.currentChatUserId === c.id ? 'active' : ''} js-start-chat-btn" data-user-id="${escapeHtml(c.id)}" data-user-name="${escapeHtml(c.name)}" data-user-role="${escapeHtml(c.role)}">
+          <div class="user-avatar" style="width:30px; height:30px; font-size:0.75rem;">${escapeHtml((c.name || '?').charAt(0).toUpperCase())}</div>
           <div class="contact-info">
-            <div class="name">${c.name}</div>
-            <div class="role">${c.role.replace('_', ' ')}</div>
+            <div class="name">${escapeHtml(c.name)}</div>
+            <div class="role">${escapeHtml((c.role || '').replace('_', ' '))}</div>
           </div>
         </div>
       `).join('');
@@ -1807,7 +1905,17 @@ const app = {
     this.currentChatUserRole = role;
 
     const activeUserEl = document.getElementById(this.currentUser.role === 'EMPLOYER' ? 'chatActiveUser' : 'seekerChatActiveUser');
-    activeUserEl.innerHTML = `<strong>Chatting with:</strong> ${unescape(userName)} <span class="role-tag ${role.toLowerCase()}">${role}</span>`;
+    if (activeUserEl) {
+      activeUserEl.textContent = '';
+      const strong = document.createElement('strong');
+      strong.textContent = 'Chatting with:';
+      activeUserEl.appendChild(strong);
+      activeUserEl.appendChild(document.createTextNode(` ${userName || ''} `));
+      const roleSpan = document.createElement('span');
+      roleSpan.className = `role-tag ${safeClassToken((role || '').toLowerCase(), 'user')}`;
+      roleSpan.textContent = role || '';
+      activeUserEl.appendChild(roleSpan);
+    }
 
     if (this.currentUser.role === 'EMPLOYER') {
       this.setEmployerTab('messages');
@@ -1830,15 +1938,24 @@ const app = {
         return;
       }
 
-      stream.innerHTML = messages.map(m => {
+      stream.textContent = '';
+      const fragment = document.createDocumentFragment();
+      messages.forEach(m => {
         const isOutgoing = m.sender.id === this.currentUser.id;
-        return `
-          <div class="message-bubble ${isOutgoing ? 'outgoing' : 'incoming'}">
-            <div>${m.content}</div>
-            <div class="message-time">${this.formatDate(m.sentAt)}</div>
-          </div>
-        `;
-      }).join('');
+        const bubble = document.createElement('div');
+        bubble.className = `message-bubble ${isOutgoing ? 'outgoing' : 'incoming'}`;
+
+        const body = document.createElement('div');
+        body.textContent = m.content || '';
+        const time = document.createElement('div');
+        time.className = 'message-time';
+        time.textContent = this.formatDate(m.sentAt);
+
+        bubble.appendChild(body);
+        bubble.appendChild(time);
+        fragment.appendChild(bubble);
+      });
+      stream.appendChild(fragment);
       stream.scrollTop = stream.scrollHeight;
     } catch (err) {
       console.error(err);
@@ -1969,22 +2086,26 @@ const app = {
         return;
       }
 
-      tbody.innerHTML = apps.map(a => `
+      tbody.innerHTML = apps.map(a => {
+        const employerName = a.jobListing.companyName || (a.jobListing.employer ? a.jobListing.employer.name : 'Employer');
+        const employerId = a.jobListing.employer ? a.jobListing.employer.id : '';
+        return `
         <tr>
-          <td style="font-weight:600;">${a.jobListing.title}</td>
-          <td style="color:var(--accent-primary); font-weight:700;">${a.jobListing.companyName || (a.jobListing.employer ? a.jobListing.employer.name : 'Employer')}</td>
-          <td style="color:var(--text-muted); font-size:0.85rem;">${this.formatDate(a.appliedAt)}</td>
-          <td><span class="status-badge ${a.status.toLowerCase()}">${a.status}</span></td>
+          <td style="font-weight:600;">${escapeHtml(a.jobListing.title)}</td>
+          <td style="color:var(--accent-primary); font-weight:700;">${escapeHtml(employerName)}</td>
+          <td style="color:var(--text-muted); font-size:0.85rem;">${escapeHtml(this.formatDate(a.appliedAt))}</td>
+          <td><span class="status-badge ${safeClassToken((a.status || 'PENDING').toLowerCase(), 'pending')}">${escapeHtml(a.status)}</span></td>
           <td>
-            ${a.resumeUrl ? `<a href="${a.resumeUrl}" target="_blank" style="color:var(--accent-primary); text-decoration:underline; font-size:0.85rem;">📄 Attached Resume</a>` : '<span style="color:var(--text-muted);">Profile CV</span>'}
+            ${a.resumeUrl ? `<a href="#" class="js-download-resume-btn" data-resume-url="${escapeHtml(a.resumeUrl)}" style="color:var(--accent-primary); text-decoration:underline; font-size:0.85rem;">📄 Attached Resume</a>` : '<span style="color:var(--text-muted);">Profile CV</span>'}
           </td>
           <td>
-            <button class="btn-secondary" style="padding:0.35rem 0.75rem;" onclick="app.startChatWithUser(${a.jobListing.employer.id}, '${escape(a.jobListing.companyName || a.jobListing.employer.name)}', 'EMPLOYER')">
+            <button class="btn-secondary js-start-chat-btn" style="padding:0.35rem 0.75rem;" data-user-id="${escapeHtml(employerId)}" data-user-name="${escapeHtml(employerName)}" data-user-role="EMPLOYER">
               Contact Employer
             </button>
           </td>
         </tr>
-      `).join('');
+      `;
+      }).join('');
     } catch (err) {
       console.error(err);
     }
@@ -2007,23 +2128,23 @@ const app = {
           <div class="job-card">
             <div class="job-card-top">
               <div style="display:flex; justify-content:space-between; align-items:center;">
-                <div class="job-company">${company}</div>
+                <div class="job-company">${escapeHtml(company)}</div>
                 <span class="chip match-score">✨ High Match</span>
               </div>
-              <h3 class="job-title">${job.title}</h3>
+              <h3 class="job-title">${escapeHtml(job.title)}</h3>
               <div class="job-meta-chips">
-                <span class="chip">${job.location || 'Remote'}</span>
-                <span class="chip">${job.jobType || 'Full-time'}</span>
-                <span class="chip salary">${this.formatCurrency(job.salary)}</span>
+                <span class="chip">${escapeHtml(job.location || 'Remote')}</span>
+                <span class="chip">${escapeHtml(job.jobType || 'Full-time')}</span>
+                <span class="chip salary">${escapeHtml(this.formatCurrency(job.salary))}</span>
               </div>
-              <p class="job-desc">${job.description}</p>
+              <p class="job-desc">${escapeHtml(job.description)}</p>
               <div class="job-requirements">
-                <strong>Skills Match:</strong> ${job.requirements}
+                <strong>Skills Match:</strong> ${escapeHtml(job.requirements)}
               </div>
             </div>
             <div class="job-card-footer">
-              <span style="font-size:0.75rem; color:var(--text-muted);">Posted ${this.formatDate(job.createdAt)}</span>
-              <button class="btn-primary" style="padding:0.5rem 1.1rem; font-size:0.88rem;" onclick="app.openApplyModal(${job.id}, '${escape(job.title)}', '${escape(company)}')">
+              <span style="font-size:0.75rem; color:var(--text-muted);">Posted ${escapeHtml(this.formatDate(job.createdAt))}</span>
+              <button class="btn-primary js-apply-job-btn" style="padding:0.5rem 1.1rem; font-size:0.88rem;" data-job-id="${escapeHtml(job.id)}" data-job-title="${escapeHtml(job.title)}" data-company-name="${escapeHtml(company)}">
                 Apply Now
               </button>
             </div>
@@ -2050,7 +2171,9 @@ const app = {
       const resumeLink = document.getElementById('currentResumeLink');
       if (user.resumeUrl) {
         resumeDisplay.style.display = 'block';
-        resumeLink.href = user.resumeUrl;
+        resumeLink.href = '#';
+        resumeLink.removeAttribute('target');
+        resumeLink.onclick = (ev) => this.downloadResume(ev, user.resumeUrl);
       } else {
         resumeDisplay.style.display = 'none';
       }
@@ -2082,7 +2205,9 @@ const app = {
         const resumeDisplay = document.getElementById('currentResumeDisplay');
         const resumeLink = document.getElementById('currentResumeLink');
         resumeDisplay.style.display = 'block';
-        resumeLink.href = data.fileUrl;
+        resumeLink.href = '#';
+        resumeLink.removeAttribute('target');
+        resumeLink.onclick = (ev) => this.downloadResume(ev, data.fileUrl);
 
         this.showToast('Resume uploaded! Click "Save Profile Changes" to persist.', 'success');
       } else {
@@ -2133,11 +2258,11 @@ const app = {
       }
 
       list.innerHTML = contacts.map(c => `
-        <div class="contact-item ${this.currentChatUserId === c.id ? 'active' : ''}" onclick="app.startChatWithUser(${c.id}, '${escape(c.name)}', '${c.role}')">
-          <div class="user-avatar" style="width:30px; height:30px; font-size:0.75rem;">${c.name.charAt(0).toUpperCase()}</div>
+        <div class="contact-item ${this.currentChatUserId === c.id ? 'active' : ''} js-start-chat-btn" data-user-id="${escapeHtml(c.id)}" data-user-name="${escapeHtml(c.name)}" data-user-role="${escapeHtml(c.role)}">
+          <div class="user-avatar" style="width:30px; height:30px; font-size:0.75rem;">${escapeHtml((c.name || '?').charAt(0).toUpperCase())}</div>
           <div class="contact-info">
-            <div class="name">${c.name}</div>
-            <div class="role">${c.role.replace('_', ' ')}</div>
+            <div class="name">${escapeHtml(c.name)}</div>
+            <div class="role">${escapeHtml((c.role || '').replace('_', ' '))}</div>
           </div>
         </div>
       `).join('');
@@ -2149,6 +2274,34 @@ const app = {
 window.app = app;
 
 window.addEventListener('DOMContentLoaded', () => app.init());
+window.addEventListener('beforeunload', () => app.cleanupActivityConnections());
+
+document.addEventListener('click', (e) => {
+  const applyBtn = e.target.closest('.js-apply-job-btn');
+  if (applyBtn) {
+    app.openApplyModal(
+      Number(applyBtn.dataset.jobId),
+      applyBtn.dataset.jobTitle || '',
+      applyBtn.dataset.companyName || ''
+    );
+    return;
+  }
+
+  const chatBtn = e.target.closest('.js-start-chat-btn');
+  if (chatBtn) {
+    app.startChatWithUser(
+      Number(chatBtn.dataset.userId),
+      chatBtn.dataset.userName || '',
+      chatBtn.dataset.userRole || ''
+    );
+    return;
+  }
+
+  const resumeBtn = e.target.closest('.js-download-resume-btn');
+  if (resumeBtn) {
+    app.downloadResume(e, resumeBtn.dataset.resumeUrl || '');
+  }
+});
 
 window.addEventListener('click', function(e) {
   if (!e.target.closest('.dropdown-container')) {

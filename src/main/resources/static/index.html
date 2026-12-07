@@ -178,6 +178,10 @@
           Job Approvals
           <span class="tab-badge" id="adminPendingBadge">0</span>
         </button>
+        <button class="tab-btn" onclick="app.setAdminTab('applications', this)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          Applications
+        </button>
         <button class="tab-btn" onclick="app.setAdminTab('settings', this)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
           System Settings
@@ -237,6 +241,30 @@
               </tr>
             </thead>
             <tbody id="adminApprovalsTableBody">
+              <!-- Rendered via JS -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Admin Tab Content: Applications Override -->
+      <div id="adminTabApplications" class="card-panel" style="display:none;">
+        <div class="panel-header">
+          <h3 class="panel-title">Platform Applications & Status Override</h3>
+          <span style="color:var(--text-muted); font-size:0.85rem;">Administrators can review and override terminal application statuses.</span>
+        </div>
+        <div class="table-responsive">
+          <table class="custom-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Applicant</th>
+                <th>Job Title</th>
+                <th>Current Status</th>
+                <th>Admin Status Override</th>
+              </tr>
+            </thead>
+            <tbody id="adminApplicationsTableBody">
               <!-- Rendered via JS -->
             </tbody>
           </table>
@@ -998,9 +1026,9 @@
           <textarea id="applyCoverLetter" class="form-control" placeholder="Share why you're a standout fit for this role..." rows="4" required></textarea>
         </div>
         <div class="form-group">
-          <label>Resume Attachment</label>
+          <label>Resume Attachment <span style="color:#f87171;">*</span></label>
           <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.4rem;">
-            Defaulting to your profile resume if not uploading a new one.
+            Required. Uses your uploaded profile resume or upload a PDF/DOC/DOCX now.
           </div>
           <input type="file" id="applyResumeFileInput" class="form-control" accept=".pdf,.doc,.docx" onchange="app.uploadApplicationResume(event)">
           <input type="hidden" id="applyResumeUrl">
@@ -1263,6 +1291,9 @@
   <!-- Toast Notification Container -->
   <div class="toast-container" id="toastContainer"></div>
 
+  <script src="js/dom-utils.js"></script>
+  <script src="js/api-client.js"></script>
+  <script src="js/ws-activity.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

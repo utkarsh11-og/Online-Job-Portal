@@ -1,21 +1,21 @@
 package com.company.jobportal.service;
 
-import com.company.jobportal.model.ActivityLog;
-import com.company.jobportal.model.Application;
-import com.company.jobportal.model.JobListing;
 import com.company.jobportal.repository.ActivityLogRepository;
 import com.company.jobportal.repository.ApplicationRepository;
 import com.company.jobportal.repository.JobListingRepository;
 import com.company.jobportal.repository.UserRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 @Service
 public class DashboardStatsServiceImpl implements DashboardStatsService {
@@ -23,57 +23,65 @@ public class DashboardStatsServiceImpl implements DashboardStatsService {
     private final JobListingRepository jobListingRepository;
     private final ApplicationRepository applicationRepository;
     private final ActivityLogRepository activityLogRepository;
+    private final Clock applicationClock;
 
     public DashboardStatsServiceImpl(UserRepository userRepository,
                                      JobListingRepository jobListingRepository,
                                      ApplicationRepository applicationRepository,
                                      ActivityLogRepository activityLogRepository) {
+        this(userRepository, jobListingRepository, applicationRepository, activityLogRepository, Clock.systemDefaultZone());
+    }
+
+    @Autowired
+    public DashboardStatsServiceImpl(UserRepository userRepository,
+                                     JobListingRepository jobListingRepository,
+                                     ApplicationRepository applicationRepository,
+                                     ActivityLogRepository activityLogRepository,
+                                     Clock applicationClock) {
         this.userRepository = userRepository;
         this.jobListingRepository = jobListingRepository;
         this.applicationRepository = applicationRepository;
         this.activityLogRepository = activityLogRepository;
+        this.applicationClock = applicationClock != null ? applicationClock : Clock.systemDefaultZone();
     }
 
     @Override
+    @Transactional(readOnly = true)
     public Map<String, Object> getAdminStats() {
         Map<String, Object> stats = new HashMap<>();
 
-        // User stats
-        stats.put("totalUsers", userRepository.count());
-        stats.put("totalEmployers", userRepository.countByRole("EMPLOYER"));
-        stats.put("totalJobSeekers", userRepository.countByRole("JOB_SEEKER"));
-        stats.put("totalAdmins", userRepository.countByRole("ADMIN"));
+        Map<String, Long> userCounts = toCountMap(userRepository.countUsersGroupedByRole());
+        long totalUsers = userCounts.values().stream().mapToLong(Long::longValue).sum();
+        stats.put("totalUsers", totalUsers);
+        stats.put("totalEmployers", userCounts.getOrDefault("EMPLOYER", 0L));
+        stats.put("totalJobSeekers", userCounts.getOrDefault("JOB_SEEKER", 0L));
+        stats.put("totalAdmins", userCounts.getOrDefault("ADMIN", 0L));
 
-        // User Engagement Metrics
-        LocalDateTime oneDayAgo = LocalDateTime.now().minusHours(24);
-        LocalDateTime sevenDaysAgo = LocalDateTime.now().minusDays(7);
-        LocalDateTime todayStart = LocalDate.now().atStartOfDay();
+        LocalDateTime now = LocalDateTime.now(applicationClock);
+        LocalDate today = LocalDate.now(applicationClock);
+        LocalDateTime oneDayAgo = now.minusHours(24);
+        LocalDateTime sevenDaysAgo = now.minusDays(7);
+        LocalDateTime todayStart = today.atStartOfDay();
 
-        long dau = activityLogRepository.countDistinctActiveUsersSince(oneDayAgo);
-        long wau = activityLogRepository.countDistinctActiveUsersSince(sevenDaysAgo);
-        long activitiesToday = activityLogRepository.countActivitiesSince(todayStart);
+        stats.put("dailyActiveUsers", activityLogRepository.countDistinctActiveUsersSince(oneDayAgo));
+        stats.put("weeklyActiveUsers", activityLogRepository.countDistinctActiveUsersSince(sevenDaysAgo));
+        stats.put("activitiesToday", activityLogRepository.countActivitiesSince(todayStart));
 
-        stats.put("dailyActiveUsers", dau);
-        stats.put("weeklyActiveUsers", wau);
-        stats.put("activitiesToday", activitiesToday);
-
-        // Recent 7-day activity logs & breakdown
-        List<ActivityLog> recentLogs = activityLogRepository.findByTimestampAfterOrderByTimestampDesc(sevenDaysAgo);
-        Map<String, Long> actionBreakdown = recentLogs.stream()
-                .filter(log -> log.getAction() != null)
-                .collect(Collectors.groupingBy(log -> log.getAction(), Collectors.counting()));
+        Map<String, Long> actionBreakdown = new LinkedHashMap<>();
+        for (Object[] row : activityLogRepository.countActionsSince(sevenDaysAgo)) {
+            if (row != null && row.length >= 2 && row[0] != null && row[1] != null) {
+                actionBreakdown.put(row[0].toString(), ((Number) row[1]).longValue());
+            }
+        }
         stats.put("actionBreakdown", actionBreakdown);
 
-        // Activity trends per day (last 7 days)
         Map<String, Long> activityTrends = new LinkedHashMap<>();
-        LocalDate today = LocalDate.now();
         for (int i = 6; i >= 0; i--) {
-            LocalDate d = today.minusDays(i);
-            activityTrends.put(d.toString(), 0L);
+            activityTrends.put(today.minusDays(i).toString(), 0L);
         }
-        for (ActivityLog log : recentLogs) {
-            if (log.getTimestamp() != null) {
-                String d = log.getTimestamp().toLocalDate().toString();
+        for (LocalDateTime ts : activityLogRepository.findTimestampsSince(sevenDaysAgo)) {
+            if (ts != null) {
+                String d = ts.toLocalDate().toString();
                 if (activityTrends.containsKey(d)) {
                     activityTrends.put(d, activityTrends.get(d) + 1);
                 }
@@ -81,61 +89,85 @@ public class DashboardStatsServiceImpl implements DashboardStatsService {
         }
         stats.put("activityTrends", activityTrends);
 
-        // Job stats
-        stats.put("totalJobs", jobListingRepository.count());
-        stats.put("activeJobs", jobListingRepository.countByStatus("ACTIVE"));
-        stats.put("pendingJobs", jobListingRepository.countByApprovalStatus("PENDING"));
-        stats.put("approvedJobs", jobListingRepository.countByApprovalStatus("APPROVED"));
-        stats.put("rejectedJobs", jobListingRepository.countByApprovalStatus("REJECTED"));
+        Map<String, Long> jobStatusCounts = toCountMap(jobListingRepository.countJobsGroupedByStatus());
+        Map<String, Long> jobApprovalCounts = toCountMap(jobListingRepository.countJobsGroupedByApprovalStatus());
+        long totalJobs = jobStatusCounts.values().stream().mapToLong(Long::longValue).sum();
+        stats.put("totalJobs", totalJobs);
+        stats.put("activeJobs", jobStatusCounts.getOrDefault("ACTIVE", 0L));
+        stats.put("pendingJobs", jobApprovalCounts.getOrDefault("PENDING", 0L));
+        stats.put("approvedJobs", jobApprovalCounts.getOrDefault("APPROVED", 0L));
+        stats.put("rejectedJobs", jobApprovalCounts.getOrDefault("REJECTED", 0L));
 
-        // Application stats
-        stats.put("totalApplications", applicationRepository.count());
-        stats.put("pendingApplications", applicationRepository.countByStatus("PENDING"));
-        stats.put("shortlistedApplications", applicationRepository.countByStatus("SHORTLISTED"));
-        stats.put("acceptedApplications", applicationRepository.countByStatus("ACCEPTED"));
-        stats.put("rejectedApplications", applicationRepository.countByStatus("REJECTED"));
+        Map<String, Long> appStatusCounts = toCountMap(applicationRepository.countApplicationsGroupedByStatus());
+        long totalApps = appStatusCounts.values().stream().mapToLong(Long::longValue).sum();
+        stats.put("totalApplications", totalApps);
+        stats.put("pendingApplications", appStatusCounts.getOrDefault("PENDING", 0L));
+        stats.put("shortlistedApplications", appStatusCounts.getOrDefault("SHORTLISTED", 0L));
+        stats.put("acceptedApplications", appStatusCounts.getOrDefault("ACCEPTED", 0L));
+        stats.put("rejectedApplications", appStatusCounts.getOrDefault("REJECTED", 0L));
 
         return stats;
     }
 
     @Override
+    @Transactional(readOnly = true)
     public Map<String, Object> getEmployerStats(Long employerId) {
         Map<String, Object> stats = new HashMap<>();
 
-        List<JobListing> employerJobs = jobListingRepository.findByEmployerId(employerId);
-        stats.put("totalJobs", employerJobs.size());
-        stats.put("activeJobs", employerJobs.stream().filter(j -> "ACTIVE".equalsIgnoreCase(j.getStatus())).count());
-        stats.put("filledJobs", employerJobs.stream().filter(j -> "FILLED".equalsIgnoreCase(j.getStatus())).count());
-        stats.put("pendingApprovalJobs", employerJobs.stream().filter(j -> "PENDING".equalsIgnoreCase(j.getApprovalStatus())).count());
+        Map<String, Long> jobStatusCounts = toCountMap(jobListingRepository.countEmployerJobsGroupedByStatus(employerId));
+        Map<String, Long> jobApprovalCounts = toCountMap(jobListingRepository.countEmployerJobsGroupedByApprovalStatus(employerId));
+        long totalJobs = jobStatusCounts.values().stream().mapToLong(Long::longValue).sum();
+        stats.put("totalJobs", totalJobs);
+        stats.put("activeJobs", jobStatusCounts.getOrDefault("ACTIVE", 0L));
+        stats.put("filledJobs", jobStatusCounts.getOrDefault("FILLED", 0L));
+        stats.put("pendingApprovalJobs", jobApprovalCounts.getOrDefault("PENDING", 0L));
 
-        List<Application> applications = applicationRepository.findByJobListingEmployerIdOrderByAppliedAtDesc(employerId);
-        stats.put("totalApplications", applications.size());
-        stats.put("pendingReview", applications.stream().filter(a -> "PENDING".equalsIgnoreCase(a.getStatus())).count());
-        stats.put("shortlisted", applications.stream().filter(a -> "SHORTLISTED".equalsIgnoreCase(a.getStatus())).count());
-        stats.put("accepted", applications.stream().filter(a -> "ACCEPTED".equalsIgnoreCase(a.getStatus())).count());
-        stats.put("rejected", applications.stream().filter(a -> "REJECTED".equalsIgnoreCase(a.getStatus())).count());
+        Map<String, Long> appStatusCounts = toCountMap(applicationRepository.countEmployerApplicationsGroupedByStatus(employerId));
+        long totalApplications = appStatusCounts.values().stream().mapToLong(Long::longValue).sum();
+        stats.put("totalApplications", totalApplications);
+        stats.put("pendingReview", appStatusCounts.getOrDefault("PENDING", 0L));
+        stats.put("shortlisted", appStatusCounts.getOrDefault("SHORTLISTED", 0L));
+        stats.put("accepted", appStatusCounts.getOrDefault("ACCEPTED", 0L));
+        stats.put("rejected", appStatusCounts.getOrDefault("REJECTED", 0L));
 
-        // Jobs with applicant count
-        Map<String, Long> applicantsPerJob = applications.stream()
-                .collect(Collectors.groupingBy(a -> a.getJobListing().getTitle(), Collectors.counting()));
+        Map<String, Long> applicantsPerJob = new LinkedHashMap<>();
+        for (Object[] row : applicationRepository.countApplicantsPerJobByEmployerId(employerId)) {
+            if (row != null && row.length >= 2 && row[0] != null && row[1] != null) {
+                applicantsPerJob.merge(row[0].toString(), ((Number) row[1]).longValue(), Long::sum);
+            }
+        }
         stats.put("applicantsPerJob", applicantsPerJob);
 
         return stats;
     }
 
     @Override
+    @Transactional(readOnly = true)
     public Map<String, Object> getJobSeekerStats(Long jobSeekerId) {
         Map<String, Object> stats = new HashMap<>();
 
-        List<Application> applications = applicationRepository.findByJobSeekerIdOrderByAppliedAtDesc(jobSeekerId);
-        stats.put("totalApplied", applications.size());
-        stats.put("pending", applications.stream().filter(a -> "PENDING".equalsIgnoreCase(a.getStatus())).count());
-        stats.put("shortlisted", applications.stream().filter(a -> "SHORTLISTED".equalsIgnoreCase(a.getStatus())).count());
-        stats.put("accepted", applications.stream().filter(a -> "ACCEPTED".equalsIgnoreCase(a.getStatus())).count());
-        stats.put("rejected", applications.stream().filter(a -> "REJECTED".equalsIgnoreCase(a.getStatus())).count());
-
-        stats.put("availableJobs", jobListingRepository.countByStatus("ACTIVE"));
+        Map<String, Long> appStatusCounts = toCountMap(applicationRepository.countJobSeekerApplicationsGroupedByStatus(jobSeekerId));
+        long totalApplied = appStatusCounts.values().stream().mapToLong(Long::longValue).sum();
+        stats.put("totalApplied", totalApplied);
+        stats.put("pending", appStatusCounts.getOrDefault("PENDING", 0L));
+        stats.put("shortlisted", appStatusCounts.getOrDefault("SHORTLISTED", 0L));
+        stats.put("accepted", appStatusCounts.getOrDefault("ACCEPTED", 0L));
+        stats.put("rejected", appStatusCounts.getOrDefault("REJECTED", 0L));
+        stats.put("availableJobs", jobListingRepository.countByStatusAndApprovalStatus("ACTIVE", "APPROVED"));
 
         return stats;
+    }
+
+    private Map<String, Long> toCountMap(List<Object[]> rows) {
+        Map<String, Long> map = new HashMap<>();
+        if (rows == null) {
+            return map;
+        }
+        for (Object[] row : rows) {
+            if (row != null && row.length >= 2 && row[0] != null && row[1] != null) {
+                map.merge(row[0].toString().toUpperCase(Locale.ROOT), ((Number) row[1]).longValue(), Long::sum);
+            }
+        }
+        return map;
     }
 }

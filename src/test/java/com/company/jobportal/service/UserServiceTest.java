@@ -100,16 +100,93 @@ class UserServiceTest {
     }
 
     @Test
-    void updateUser_EncodesPasswordWhenProvided() {
-        sampleUser.setPassword("newPass456");
-        when(passwordEncoder.encode("newPass456")).thenReturn("encodedNewPass");
+    void createUser_NullOrBlankPassword_ThrowsException() {
+        sampleUser.setPassword(null);
+        assertThrows(IllegalArgumentException.class, () -> userService.createUser(sampleUser));
+
+        sampleUser.setPassword("   ");
+        assertThrows(IllegalArgumentException.class, () -> userService.createUser(sampleUser));
+
+        verify(passwordEncoder, never()).encode(any());
+        verify(userRepository, never()).save(any());
+    }
+
+    @Test
+    void updateUser_PreservesExistingPasswordHashWithoutReEncoding() {
+        sampleUser.setPassword("$2a$10$existingEncodedHashValue123456789012345678901234567890");
         when(userRepository.save(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         User updated = userService.updateUser(sampleUser);
 
+        assertEquals("$2a$10$existingEncodedHashValue123456789012345678901234567890", updated.getPassword());
+        verify(passwordEncoder, never()).encode(any());
+        verify(userRepository, times(1)).save(sampleUser);
+    }
+
+    @Test
+    void updateUserWithRawPassword_EncodesPasswordOnceWhenProvided() {
+        sampleUser.setPassword("existingHash");
+        when(passwordEncoder.encode("newPass456")).thenReturn("encodedNewPass");
+        when(userRepository.save(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        User updated = userService.updateUser(sampleUser, "newPass456");
+
         assertEquals("encodedNewPass", updated.getPassword());
         verify(passwordEncoder, times(1)).encode("newPass456");
         verify(userRepository, times(1)).save(sampleUser);
+    }
+
+    @Test
+    void updateUserWithRawPassword_BlankOrNullPreservesExistingHash() {
+        sampleUser.setPassword("existingHash");
+        when(userRepository.save(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        User updatedNull = userService.updateUser(sampleUser, null);
+        User updatedBlank = userService.updateUser(sampleUser, "   ");
+
+        assertEquals("existingHash", updatedNull.getPassword());
+        assertEquals("existingHash", updatedBlank.getPassword());
+        verify(passwordEncoder, never()).encode(any());
+    }
+
+    @Test
+    void changePassword_ValidCurrentPassword_EncodesNewPasswordOnce() {
+        sampleUser.setPassword("existingHash");
+        when(passwordEncoder.matches("oldPass", "existingHash")).thenReturn(true);
+        when(passwordEncoder.encode("newSecurePass")).thenReturn("newEncodedHash");
+        when(userRepository.save(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        userService.changePassword(sampleUser, "oldPass", "newSecurePass");
+
+        assertEquals("newEncodedHash", sampleUser.getPassword());
+        verify(passwordEncoder, times(1)).encode("newSecurePass");
+        verify(userRepository, times(1)).save(sampleUser);
+    }
+
+    @Test
+    void changePassword_IncorrectCurrentPassword_ThrowsAndLeavesHashUnchanged() {
+        sampleUser.setPassword("existingHash");
+        when(passwordEncoder.matches("wrongPass", "existingHash")).thenReturn(false);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> userService.changePassword(sampleUser, "wrongPass", "newSecurePass"));
+
+        assertEquals("existingHash", sampleUser.getPassword());
+        verify(passwordEncoder, never()).encode(any());
+        verify(userRepository, never()).save(any());
+    }
+
+    @Test
+    void changePassword_BlankPasswords_ThrowsException() {
+        sampleUser.setPassword("existingHash");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> userService.changePassword(sampleUser, "  ", "newPass"));
+        assertThrows(IllegalArgumentException.class,
+                () -> userService.changePassword(sampleUser, "oldPass", "  "));
+
+        verify(passwordEncoder, never()).encode(any());
+        verify(userRepository, never()).save(any());
     }
 
     @Test

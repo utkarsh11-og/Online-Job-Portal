@@ -94,4 +94,60 @@ class AuthControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Admin accounts cannot be registered publicly"));
     }
+
+    @Test
+    void register_RolePrefixedAdmin_ReturnsBadRequest() throws Exception {
+        Map<String, String> regRequest = new HashMap<>();
+        regRequest.put("name", "Fake Role Admin");
+        regRequest.put("email", "fakeroleadmin@example.com");
+        regRequest.put("password", "password123");
+        regRequest.put("role", "ROLE_ADMIN");
+
+        mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(regRequest)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Admin accounts cannot be registered publicly"));
+    }
+
+    @Test
+    void register_UnsupportedRole_ReturnsBadRequest() throws Exception {
+        Map<String, String> regRequest = new HashMap<>();
+        regRequest.put("name", "Super User");
+        regRequest.put("email", "superuser@example.com");
+        regRequest.put("password", "password123");
+        regRequest.put("role", "SUPERUSER");
+
+        mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(regRequest)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").exists());
+    }
+
+    @Test
+    void register_NullOrBlankPassword_ReturnsBadRequest() throws Exception {
+        Map<String, String> nullPassReq = new HashMap<>();
+        nullPassReq.put("name", "No Pass");
+        nullPassReq.put("email", "nopass_" + UUID.randomUUID().toString().substring(0, 8) + "@example.com");
+        nullPassReq.put("role", "JOB_SEEKER");
+
+        mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(nullPassReq)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Password is required"));
+
+        Map<String, String> blankPassReq = new HashMap<>();
+        blankPassReq.put("name", "Blank Pass");
+        blankPassReq.put("email", "blankpass_" + UUID.randomUUID().toString().substring(0, 8) + "@example.com");
+        blankPassReq.put("password", "   ");
+        blankPassReq.put("role", "JOB_SEEKER");
+
+        mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(blankPassReq)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Password is required"));
+    }
 }

@@ -4,6 +4,7 @@ import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.io.Decoders;
 import io.jsonwebtoken.security.Keys;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Component;
@@ -17,11 +18,28 @@ import java.util.function.Function;
 @Component
 public class JwtUtils {
 
-    @Value("${jwt.secret}")
+    @Value("${jwt.secret:}")
     private String SECRET;
 
     @Value("${jwt.expiration}")
     private long jwtExpirationMs;
+
+    @PostConstruct
+    public void validateJwtConfiguration() {
+        if (SECRET == null || SECRET.isBlank()) {
+            throw new IllegalStateException("jwt.secret must not be null or blank");
+        }
+        byte[] keyBytes;
+        try {
+            keyBytes = Decoders.BASE64.decode(SECRET.trim());
+        } catch (RuntimeException ex) {
+            throw new IllegalStateException("jwt.secret must be a valid Base64-encoded key", ex);
+        }
+        if (keyBytes.length < 32) {
+            throw new IllegalStateException("jwt.secret must decode to at least 32 bytes (256 bits) for HS256");
+        }
+        this.SECRET = SECRET.trim();
+    }
 
     public String extractUsername(String token) {
         return extractClaim(token, claims -> claims.getSubject());
